@@ -173,9 +173,9 @@ const taskNum = (id: string) => Number(id.match(/^T-(\d+)/)?.[1] ?? 0);
  * updated the `tasks` metadata, so D-0197 still asked "what to do with 5 task(s)?" while 473 tasks were parked behind
  * it (2026-12-03). Rebuild the count in the question and the task list in the Context section whenever the card's task
  * set grows. Pure: unit-tested. */
-export function refreshCardFace(card: Meta, tasks: { id: string; title?: string }[], body: string): { question: string; body: string } {
+export function refreshCardFace(card: Meta, tasks: { id: string; title?: string }[], body: string): { question?: string; body: string } {
   const n = tasks.length;
-  const question = (card.question ?? "")
+  const question = card.question === undefined ? undefined : card.question
     .replace(/\b\d+ task\(s\)\?/, `${n} task(s)?`)
     .replace(/\d+ 个任务怎么办/, `${n} 个任务怎么办`)
     .slice(0, 60);
@@ -355,7 +355,19 @@ export function supervise(cfg: Cfg, host: string, t = Date.now(), readPrState = 
     journal(host, L(`🧭 supervisor: merged ${m.drop.length + 1} ${CAUSE_LABEL(m.keep.supervisor_cause ?? "")} cards into ${m.keep.id} (${m.tasks.length} tasks)`, `🧭 supervisor: ${CAUSE_LABEL(m.keep.supervisor_cause ?? "")} 的 ${m.drop.length + 1} 张卡合并进 ${m.keep.id}（${m.tasks.length} 个任务）`));
   }
   const openByCause = new Map<string, Meta>();
-  for (const p of list(P("decisions", "open"), /^D-.*\.md$/)) { const mm = readDoc(p).meta; if (mm.supervisor_cause && mm.answer === undefined) openByCause.set(mm.supervisor_cause, mm); }
+  for (const p of list(P("decisions", "open"), /^D-.*\.md$/)) {
+    const { meta, body } = readDoc(p);
+    if (!meta.supervisor_cause || meta.answer !== undefined) continue;
+    // heal a card created before refreshCardFace existed (or edited elsewhere): it would otherwise keep showing its
+    // creation count until another task joins it
+    const tasks = (meta.tasks ?? meta.task ?? "").split(",").filter(Boolean).map((id) => ({ id, title: byId.get(id)?.meta.title }));
+    const face = refreshCardFace(meta, tasks, body ?? "");
+    if (face.question !== meta.question || face.body !== (body ?? "")) {
+      writeDoc(p, { ...meta, ...(face.question !== undefined ? { question: face.question } : {}) }, face.body);
+      meta.question = face.question ?? meta.question;
+    }
+    openByCause.set(meta.supervisor_cause, meta);
+  }
   for (const [cause, vs] of groupByCause(verdicts)) {
     const fresh = alreadyAsked(cause, vs.map((x) => x.id), cards);
     if (!fresh.length) continue;

@@ -20,9 +20,9 @@ const task = (m: Record<string, string>, folder: "waiting" | "blocked" = "waitin
 // The cards supervise() opens go too: their summary names merge gates (合并), so a later file's search over
 // decisions would find them.
 afterAll(() => {
-  for (const id of ["T-0101", "T-0102", "T-0103", "T-0201", "T-0202", "T-0301", "T-0811", "T-0812"]) for (const f of ["inbox", "waiting", "blocked"]) rmSync(P("tasks", f, `${id}.md`), { force: true });
+  for (const id of ["T-0101", "T-0102", "T-0103", "T-0201", "T-0202", "T-0301", "T-0811", "T-0812", "T-0821", "T-0822"]) for (const f of ["inbox", "waiting", "blocked"]) rmSync(P("tasks", f, `${id}.md`), { force: true });
   for (const f of ["open", "closed"]) for (const p of list(P("decisions", f))) if (readDoc(p).meta.supervisor_cause) rmSync(p, { force: true });
-  rmSync(P("fleet", "hosts", "lb2.json"), { force: true });
+  for (const h of ["lb2", "lb3"]) rmSync(P("fleet", "hosts", `${h}.json`), { force: true });
 });
 
 test("young, normally cycling waits are left alone", () => {
@@ -237,6 +237,22 @@ test("supervise(): a card that absorbs a new stall rewrites its face to the full
   expect(card.body).toContain("T-0812 new stall");
   expect(card.body).toContain("T-0811 stuck one");
   expect(card.body).not.toContain("old face");
+});
+
+test("supervise(): heals an existing card left with its creation count, and only once", () => {
+  const seen = new Date().toISOString();
+  mkdirSync(P("fleet", "hosts"), { recursive: true });
+  writeFileSync(P("fleet", "hosts", "lb3.json"), JSON.stringify({ ...lin, host: "lb3", caps: ["os:linux", "host:lb3"], seen }));
+  writeDoc(P("decisions", "open", "D-0821.md"), { id: "D-0821", task: "T-0821", tasks: "T-0821,T-0822", agent: "lead", host: "lb3", created: "2026-11-20T00:00:00Z", supervisor_cause: "slow:lb3", question: "lb3 上的长时间运行，5 个任务怎么办？", options: "A | B" }, "## Context\nold face\n\n## Options\n- A: a\n");
+  for (const n of ["T-0821", "T-0822"]) writeDoc(P("tasks", "blocked", `${n}.md`), { id: n, title: n === "T-0821" ? "one" : "two", agent: "lead", claimed_by: "lb3", status: "needs_decision", decision: "D-0821", created: "2026-11-20T00:00:00Z" }, "b");
+  supervise({ fleet: {}, supervisor: { max_age_hours: 3 } }, "lb3");
+  const card = readDoc(P("decisions", "open", "D-0821.md"));
+  expect(card.meta.question).toContain("2 个任务怎么办");
+  expect(card.body).toContain("T-0822 two");
+  expect(card.body).not.toContain("old face");
+  const before = readFileSync(P("decisions", "open", "D-0821.md"), "utf8");
+  supervise({ fleet: {}, supervisor: { max_age_hours: 3 } }, "lb3"); // healed already: no rewrite
+  expect(readFileSync(P("decisions", "open", "D-0821.md"), "utf8")).toBe(before);
 });
 
 test("supervise(): a settled platform cause resumes new tasks with the standing answer instead of a new card, once", () => {
