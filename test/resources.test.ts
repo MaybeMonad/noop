@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { allowedParallel, busyShare, canRunHeavy, cleanupLine, diskAlertDue, pressureOf, staleDerivedData } from "../src/resources";
+import { allowedParallel, busyShare, canRunHeavy, cleanupLine, diskAlertDue, pressureOf, readAlertState, staleDerivedData, writeAlertState } from "../src/resources";
 
 test("busyShare measures the busy fraction of a CPU tick delta", () => {
   expect(busyShare(null, { idle: 100, total: 200 })).toBeNull(); // no baseline
@@ -77,6 +77,22 @@ test("diskAlertDue alerts once, then only after 6h or another 5GB drop", () => {
   expect(diskAlertDue({ at, freeGB: 51 }, at + 5.9 * 3600_000, 50)).toBe(false);
   expect(diskAlertDue({ at, freeGB: 51 }, at + 30 * 60_000, 46)).toBe(true); // worse by 5GB
   expect(diskAlertDue({ at, freeGB: 51 }, at + 6 * 3600_000, 51)).toBe(true); // reminder after 6h
+});
+
+test("the disk alert debounce survives a daemon restart", () => {
+  const dir = mkdtempSync(join(tmpdir(), "noop-disk-alert-"));
+  const p = join(dir, "disk-alert.json");
+  try {
+    expect(readAlertState(p).at).toBe(0); // no file yet: never alerted
+    const alerted = { at: 1_800_000_000_000, freeGB: 21 };
+    writeAlertState(alerted, p);
+    expect(readAlertState(p)).toEqual(alerted);
+    // a restarted daemon reads the persisted value instead of paging the owner again 30 min later
+    expect(diskAlertDue(readAlertState(p), alerted.at + 30 * 60_000, 21)).toBe(false);
+    expect(diskAlertDue(readAlertState(p), alerted.at + 6.1 * 3600_000, 21)).toBe(true); // the 6h reminder still fires
+    writeFileSync(p, "{not json");
+    expect(readAlertState(p).at).toBe(0); // a corrupt file degrades to "never alerted"
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 // The grandchild of the alert bug above: a pass that frees nothing used to journal "nothing big" anyway, 26 times in

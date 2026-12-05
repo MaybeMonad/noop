@@ -1,6 +1,6 @@
 // Resource governor: telemetry, adaptive parallelism, per-agent CPU budgets, automatic disk cleanup.
 // Everything here is deterministic code — agents never decide to delete things on their own.
-import { existsSync, lstatSync, readFileSync, readdirSync, rmSync, statSync, statfsSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, readdirSync, rmSync, statSync, statfsSync, writeFileSync } from "node:fs";
 import { availableParallelism, cpus, freemem, homedir, loadavg, tmpdir, totalmem } from "node:os";
 import { join } from "node:path";
 import { $ } from "bun";
@@ -364,8 +364,22 @@ export async function reapScratch(cfg: Cfg, busyRepos: Set<string>, force = fals
 let lastCleanup = 0;
 
 // Debounce the low-disk alert: no point paging the owner every 30 min about a disk that is not getting worse
-// (observed: 12 identical alerts in 6h, each having freed 0.0GB).
-let lastDiskAlert = { at: 0, freeGB: Infinity };
+// (observed: 12 identical alerts in 6h, each having freed 0.0GB). The last alert is kept on disk, local to this
+// machine: an in-memory value restarted at "never alerted" after every self-update restart, so a host that stays
+// below the threshold paged the owner once per restart (48 restarts and 74 disk alerts in about a day on one host).
+const ALERT_STATE = join(homedir(), ".noop", "disk-alert.json");
+/** The persisted last low-disk alert; a missing or corrupt file means "never alerted". */
+export function readAlertState(path = ALERT_STATE): { at: number; freeGB: number } {
+  try {
+    const v = JSON.parse(readFileSync(path, "utf8"));
+    if (typeof v?.at === "number" && typeof v?.freeGB === "number") return v;
+  } catch {}
+  return { at: 0, freeGB: Infinity };
+}
+export function writeAlertState(v: { at: number; freeGB: number }, path = ALERT_STATE): void {
+  try { writeFileSync(path, JSON.stringify(v)); } catch {}
+}
+let lastDiskAlert: { at: number; freeGB: number } | null = null;
 
 /** Re-alert when never alerted, 6h since the last one, or free space dropped another 5GB. Pure, so it is testable. */
 export function diskAlertDue(prev: { at: number; freeGB: number }, now: number, freeGB: number, everyMs = 6 * 3600_000, dropGB = 5): boolean {
@@ -409,15 +423,17 @@ export async function ensureDisk(cfg: Cfg, host: string, busyRepos: Set<string>,
   let total = 0;
   for (const step of cleanupSteps(cfg, busyRepos)) {
     const freed = await step.run().catch(() => 0);
-    total += freed;
+    total += Math.max(0, freed); // a step can measure a negative delta when something grew mid-pass; never say "freed -0.3GB"
     if (freed > 1e8) lines.push(`${step.name}: ${gb(freed)}GB`);
     s = sample(cfg);
     if (!low(s)) break;
   }
   const msg = cleanupLine(total, lines, s.diskFreeGB);
   if (msg) journal(host, msg);
+  lastDiskAlert ??= readAlertState();
   if (low(s) && diskAlertDue(lastDiskAlert, Date.now(), s.diskFreeGB)) {
     lastDiskAlert = { at: Date.now(), freeGB: s.diskFreeGB };
+    writeAlertState(lastDiskAlert);
     const why = await cleanupBlindSpot(cfg).catch(() => null);
     await alert(L(`⚠️ ${host} is still low on disk: ${s.diskFreeGB}GB free (${s.diskFreePct}%) after automatic cleanup freed ${gb(total)}GB`
       + `${why ? `; ${why.en}` : ""}. Needs your attention.`,
