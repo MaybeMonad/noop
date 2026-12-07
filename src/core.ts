@@ -249,7 +249,7 @@ export function detectedTags(): string[] {
  *  and the owner's tags for it; "-tag" in the owner's list removes a detected one that is wrong. */
 export function hostCaps(cfg: Cfg): string[] {
   const os = process.platform === "darwin" ? "macos" : process.platform === "win32" ? "windows" : "linux";
-  const clis = ["claude", "codex", "gh", "cargo", "bun", "node"].filter((c) => Bun.which(c)).map((c) => `cli:${c}`);
+  const clis = [...AGENT_CLIS, "gh", "cargo", "bun", "node"].filter((c) => Bun.which(c)).map((c) => `cli:${c}`);
   const owner = ownerTags(cfg, hostName(cfg));
   const hidden = owner.filter((t) => t.startsWith("-")).map((t) => t.slice(1));
   const extra = [...detectedTags(), ...(cfg.host?.caps ?? []), ...owner.filter((t) => !t.startsWith("-"))].filter((t) => !hidden.includes(t));
@@ -348,9 +348,15 @@ export function cliHintPatch(meta: Record<string, string>, per: unknown, suggest
   return { cli_hint: hint };
 }
 
-/** The agent CLIs (claude, codex) installed on at least one of these hosts, read from their `cli:*` caps. */
+/** The agent CLIs Noop can run tasks with. Antigravity (`agy`) is opt-in: a task uses it only when the owner names it
+ *  (a member's CLIs in Settings or `noop add --cli agy`); the default stays Claude, then Codex. */
+export const AGENT_CLIS = ["claude", "codex", "agy"];
+/** How a CLI is called in the app and in notices. */
+export const cliName = (cli: string) => (cli === "claude" ? "Claude" : cli === "codex" ? "Codex" : cli === "agy" ? "Antigravity" : cli);
+
+/** The agent CLIs installed on at least one of these hosts, read from their `cli:*` caps. */
 export function fleetClis(caps: string[][]): string[] {
-  return ["claude", "codex"].filter((c) => caps.some((cs) => cs.includes(`cli:${c}`)));
+  return AGENT_CLIS.filter((c) => caps.some((cs) => cs.includes(`cli:${c}`)));
 }
 
 /** May quota/login failover switch this task to `cli`? Not when the owner's per-member config (`clis.agents`) leaves
@@ -534,13 +540,16 @@ export function exclusiveRunning(host: string, ids?: Set<string>): string | null
   return null;
 }
 
-export function pickTask(cfg: Cfg, myLoad = 0, heavyOk = true, running = 0): string | null {
+/** `canStart` is asked last, for a task that passes every other gate: the daemon passes "this host has a usable account
+ *  for it" (accounts.ts taskAccount), so a task no account here can run now stays in the inbox for another host instead
+ *  of being claimed and put back — each such round trip is two commits to the Durable Object. */
+export function pickTask(cfg: Cfg, myLoad = 0, heavyOk = true, running = 0, canStart: (meta: Record<string, string>) => boolean = () => true): string | null {
   const caps = hostCaps(cfg);
   const rank: Record<string, number> = { urgent: 0, high: 1, normal: 2, low: 3 };
   const cands = list(P("tasks", "inbox"), /^T-.*\.md$/)
     .map((p) => ({ p, m: readDoc(p).meta }))
     // the planner decides where a task runs first; unplanned tasks wait for it (at most plan_wait_minutes)
-    .filter(({ m }) => (m.planned || Date.now() - Date.parse(m.created ?? "") > (cfg.fleet?.plan_wait_minutes ?? 3) * 60_000) && matches(m, caps) && chooseCli(m, cfg) && !yieldToPreferred(m, caps, cfg) && !yieldToPriority(m, cfg) && !yieldHeavy(m, cfg, myLoad, heavyOk))
+    .filter(({ m }) => (m.planned || Date.now() - Date.parse(m.created ?? "") > (cfg.fleet?.plan_wait_minutes ?? 3) * 60_000) && matches(m, caps) && chooseCli(m, cfg) && !yieldToPreferred(m, caps, cfg) && !yieldToPriority(m, cfg) && !yieldHeavy(m, cfg, myLoad, heavyOk) && canStart(m))
     .sort((a, b) => (rank[a.m.priority] ?? 2) - (rank[b.m.priority] ?? 2) || a.p.localeCompare(b.p));
   const top = cands[0];
   if (!top) return null;

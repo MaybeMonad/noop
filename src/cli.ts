@@ -37,7 +37,7 @@ import { cloudDeploy, startCloudBridge } from "./cloud";
 import { adoptCloudUrl, clockSkewMs, readHubToml } from "./sync";
 import { judgeAccuracy, level, needsApproval, newerParkedCopy, newestParkedCopies, noteStuckRoutine, proposeBatch, resolveProposals, retireParkedCopy, retireUnrunnableCopy, retireUnrunnableProposed, routineParkedOnDecision, routineQueued, routinesAwaitingApproval, supersedeProposed } from "./autonomy";
 import { CODE, L, UPDATE_REQUEST, type UpdateState, setUpdateState, updateState, allowedClis, failoverAllowed, cliHintPatch, fleetClis, capOk, idTagFor, isPrimary, isCloudDeployHost, knownHostCaps, runningRev, setApprovalGate, setIdTag, normalizeRequires, TAG_GLOSSARY } from "./core";
-import { accountEnv, accountsStatus, classify, failoverAccount, networkBlocked, pendingLoginIds, pickAccount, reportFailure, reportNetworkBlock, retryLogins, submitLoginCode } from "./accounts";
+import { accountEnv, accountsStatus, classify, failoverAccount, networkBlocked, pendingLoginIds, pickAccount, reportFailure, reportNetworkBlock, retryLogins, submitLoginCode, taskAccount } from "./accounts";
 import { channelPrompt, channels, resolveChannels, taskChannels, updateChannel } from "./channels";
 import { shellBash } from "./shell";
 import { replyCmd, superviseSlack, threadCmd } from "./slack";
@@ -215,9 +215,9 @@ async function processTask(path: string, cfg: Cfg, host: string) {
   const installed = (c: string) => !!Bun.which(c);
   const crossOk = failoverAllowed(meta, cfg);
   await sharedSecrets(cfg); // shared Claude keys decide which accounts exist
-  const first = pickAccount(cfg, wanted.filter(installed)) ?? failoverAccount(cfg, null, wanted, installed, crossOk);
+  const first = taskAccount(cfg, meta, installed); // the rule the picker checked before claiming
   const agent = meta.agent || "lead";
-  if (!first) { // no usable account right now → put it back, don't fail it
+  if (!first) { // an account parked between the pick and now → put it back, don't fail it
     await locked(async () => {
       writeDoc(P("tasks", "inbox", `${meta.id}.md`), { ...meta, claimed_by: undefined }, body);
       if (existsSync(path)) unlinkSync(path);
@@ -989,20 +989,34 @@ export async function tick(cfg: Cfg, background = false) {
   const busyRepos = new Set(list(P("tasks", "active"), /^T-.*\.md$/).map((p) => readDoc(p).meta)
     .filter((m) => m.claimed_by === host && m.repo).map((m) => resolve(m.repo.replace(/^~/, homedir()))));
   await ensureDisk(cfg, host, busyRepos, (t) => notify(t, cfg));
+  // shared Claude keys decide which accounts the picker sees; a 15-minute-old set is fine for picking (processTask
+  // refreshes it before running), so an idle tick costs no extra request
+  const queuedNow = list(P("tasks", "inbox"), /^T-.*\.md$/).length;
+  if (queuedNow) await sharedSecrets(cfg, fetch, 15 * 60_000).catch(() => {});
   const jobs: Promise<void>[] = [];
   const tried = new Set<string>();
-  const queued = list(P("tasks", "inbox"), /^T-.*\.md$/).length;
+  const queued = queuedNow;
   let stall = ""; // why this tick started nothing, for the journal below
   for (;;) {
     if (draining) break; // stopping: finish what runs, start nothing new
     const s = sample(cfg);
     const max = allowedParallel(s, cfg, running);
     if (running >= max) { stall = `${L("resources", "资源")}: ${running} running, ${max} allowed (mem free ${s.memFreePct}%, disk ${s.diskFreeGB}GB, load ${s.load1}/${s.cores})`; break; }
+    // claude/codex only: default tasks never run on agy, so a signed-in agy must not keep this loop claiming tasks it requeues
     if (!pickAccount(cfg, ["claude", "codex"].filter((c) => Bun.which(c)))) { stall = L("no usable AI account", "没有可用的 AI 账户"); break; }
     if ((await githubStarved(cfg)).starved && list(P("tasks", "inbox"), /^T-.*\.md$/).every((p) => GH_HEAVY.has(readDoc(p).meta.agent))) { stall = L("GitHub quota too low for these agents", "GitHub 配额过低，跑不了这些 agent"); break; }
     const excl = running > 0 ? exclusiveRunning(host, runningIds) : null;
     if (excl) { stall = L(`exclusive task ${excl} running`, `独占任务 ${excl} 运行中`); break; }
-    const t = pickTask(cfg, pressureOf(s), canRunHeavy(s, cfg, running), running);
+    // the account check depends only on the task's CLIs and member policy: ask once per kind, not per queued task
+    // (on macOS a parked subscription's check starts a `security` process)
+    const startable = new Map<string, boolean>();
+    const canStart = (m: Record<string, string>) => {
+      const k = JSON.stringify([allowedClis(m, cfg), cfg.clis?.agents?.[m.agent || "lead"] ?? null]);
+      if (!startable.has(k)) startable.set(k, !!taskAccount(cfg, m));
+      return startable.get(k)!;
+    };
+    const t = pickTask(cfg, pressureOf(s), canRunHeavy(s, cfg, running), running, canStart);
+    if (!t && running === 0 && pickTask(cfg, pressureOf(s), canRunHeavy(s, cfg, running), running)) { stall = L("no usable AI account for the queued tasks' CLIs", "排队任务允许的 CLI 在本机都没有可用账户"); break; }
     if (!t) { stall = running > 0 ? L("no queued task this host can run now (an exclusive task may be waiting for this host to drain)", "队列里没有本机现在能跑的任务（可能有独占任务在等本机空闲）") : L("no queued task this host can run now", "队列里没有本机现在能跑的任务"); break; }
     const active = await claim(t, host);
     if (!active) { if (tried.has(t)) { stall = L(`could not claim ${t}`, `无法领取 ${t}`); break; } tried.add(t); continue; } // e.g. offline: don't spin on the same task
@@ -1402,7 +1416,8 @@ async function status(cfg: Cfg, brief = false) {
     if (u?.free) {
       const pct = (k: string) => { const n = Math.round((100 * u[k]) / u.free[k]); return (n >= 80 ? C.red : n >= 50 ? C.yellow : C.green)(`${n}%`); };
       row("cloudflare", `${u.requests} requests ${pct("requests")} · ${u.rowsRead} rows read ${pct("rowsRead")} · ${u.rowsWritten} rows written ${pct("rowsWritten")} · db ${(u.dbBytes / 1e6).toFixed(0)} MB · ${u.level === "ok" ? C.green(u.level) : C.yellow(u.level)}`);
-      row("", C.dim("of the free plan, today (UTC)"));
+      const customBudget = u.dailyWriteBudget && u.dailyWriteBudget !== u.free.rowsWritten;
+      row("", C.dim("of the free plan, today (UTC)" + (customBudget ? ` · deployment write budget: ${u.dailyWriteBudget} rows/day` : "")));
     }
   }
 
@@ -1477,7 +1492,7 @@ const HELP = `Noop — your own AI team
 
   noop tasks                  the work queue, routines waiting for approval and open decisions
   noop tick                   one cycle: pull → routines → replies → judge → run tasks → push
-  noop add "title" [-b body] [-a agent] [-r os:linux (hard)] [--prefer os:macos (soft)] [-w heavy|exclusive] [--host name] [--repo ~/work/x] [-p high] [--cli claude|codex]
+  noop add "title" [-b body] [-a agent] [-r os:linux (hard)] [--prefer os:macos (soft)] [-w heavy|exclusive] [--host name] [--repo ~/work/x] [-p high] [--cli claude|codex|agy]
   (-w exclusive: benchmarks; starts only on an idle host and nothing else starts there while it runs)
   noop decide D-0001 "A"      answer a decision from the terminal
   noop learn [--full] [--dry]  learn the CEO from local Claude/Codex sessions (digest stays local; principles go to memory)

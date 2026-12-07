@@ -28,7 +28,7 @@ import { channels, updateChannel } from "./channels";
 import { localStore } from "./brain";
 import { type Brief, briefFeedback } from "./briefing";
 import { ensureWebClient } from "./webclient";
-import { localSecretList, localSecretPut } from "./secrets";
+import { localSecretList, localSecretPut, localSecretReveal } from "./secrets";
 import { checkSlack, OLD_MARK, SLACK_MANIFEST, slackOn, slackStatus } from "./slack";
 import { type McpServer, mcpProblem, mcpServers } from "../app/mcp-servers";
 
@@ -264,7 +264,7 @@ export function status() {
 }
 
 // ---------------------------------------------------------------- settings (UI-adjustable, shared via data repo)
-const SETTABLE = ["clis", "autonomy", "routines", "host", "idle", "judge", "resources", "notify_prefs", "commands", "media_days", "mcp_servers", "fleet", "slack", "claude_accounts"]; // claude_accounts: { <account>: { label, priority } }; whitelisted (fleet: only host_priority and host_tags; slack: only its rules, never a token) top-level keys
+const SETTABLE = ["clis", "autonomy", "routines", "host", "idle", "judge", "resources", "notify_prefs", "commands", "media_days", "mcp_servers", "fleet", "slack", "claude_accounts"]; // claude_accounts: { <account>: { label, priority, enabled } }; whitelisted (fleet: only host_priority and host_tags; slack: only its rules, never a token) top-level keys
 
 /** What an agent is for, from its profile's first line: "# Name (中文名) — what it does". */
 /** Chinese titles and one-liners for the built-in roles (a profile's own Chinese "(标题)" and text still win where present). */
@@ -349,7 +349,7 @@ export function settingsView() {
       hosts: knownHosts().map((host) => ({ host, priority: hostPriority(cfg, host), primary: host === primaryHost(cfg), tags: ownerTags(cfg, host), caps: beatCaps(host) })),
       tag_glossary: TAG_GLOSSARY,
     },
-    options: { clis: [["claude"], ["codex", "claude"], ["claude", "codex"], ["codex"]], autonomy: ["onboarding", "assisted", "autonomous"] },
+    options: { clis: [["claude"], ["codex", "claude"], ["claude", "codex"], ["codex"], ["agy", "claude"], ["claude", "agy"], ["agy"]], autonomy: ["onboarding", "assisted", "autonomous"] },
   };
 }
 
@@ -361,7 +361,7 @@ const beatCaps = (host: string): string[] => { try { return JSON.parse(readFileS
 /** Every machine that has ever sent a heartbeat (fleet/hosts/<host>.json), online or not. */
 const knownHosts = () => (existsSync(P("fleet", "hosts")) ? readdirSync(P("fleet", "hosts")).filter((f) => f.endsWith(".json")).map((f) => f.slice(0, -5)).sort() : []);
 
-/** Only a short label and a bounded integer priority per account name; null clears that field (or the whole entry). */
+/** Only a short label, a bounded integer priority and an on/off switch per account name; null clears that field (or the whole entry). */
 export function accountPrefsPatch(v: unknown): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const [n, p] of Object.entries(v && typeof v === "object" && !Array.isArray(v) ? v : {})) {
@@ -371,6 +371,7 @@ export function accountPrefsPatch(v: unknown): Record<string, unknown> {
     if (typeof x.label === "string") e.label = x.label.trim().slice(0, 40);
     if (x.priority === null) e.priority = 0;
     else if (x.priority !== undefined && Number.isFinite(Number(x.priority))) e.priority = Math.max(-99, Math.min(99, Math.round(Number(x.priority))));
+    if (typeof x.enabled === "boolean") e.enabled = x.enabled;
     out[n] = e;
   }
   return out;
@@ -438,7 +439,7 @@ export async function updateFleet(): Promise<string> {
  *  reads before picking an account, so the switch reaches it with its next pull. */
 export async function setHostAuth(host: unknown, cli: unknown, mode: unknown): Promise<string> {
   if (typeof host !== "string" || !/^[\w.-]{1,64}$/.test(host)) return "host required";
-  if (cli !== "claude" && cli !== "codex") return "cli must be claude or codex";
+  if (cli !== "claude" && cli !== "codex" && cli !== "agy") return "cli must be claude, codex or agy";
   if (!validMode(mode)) return "mode must be auto, oauth, api or an account name";
   await locked(async () => {
     await _pull().catch(() => {});
@@ -643,6 +644,10 @@ export function startServer(cfg: Cfg, onOwnerTask: OwnerTask) {
         const b = (await req.json().catch(() => ({}))) as { name?: unknown; value?: unknown };
         const r = await localSecretPut(loadConfig(), b.name, b.value);
         return "error" in r ? json(r, 400) : json(r);
+      }
+      if (url.pathname === "/api/secrets/reveal" && req.method === "POST") {
+        const r = await localSecretReveal(loadConfig(), ((await req.json().catch(() => ({}))) as { names?: unknown }).names);
+        return "error" in r ? json(r, 400) : Response.json(r, { headers: { "Cache-Control": "no-store" } });
       }
       if (url.pathname === "/api/settings" && req.method === "GET") return json(settingsView());
       if (url.pathname === "/api/settings" && req.method === "PUT") return json(await saveSettings((await req.json()) as Record<string, unknown>));

@@ -37,7 +37,7 @@ export type HostInfo = {
   /** Its private IPv4 address on the local network, when the machine found one. */
   lan?: string;
   clis?: string[];
-  accounts?: { cli: string; name: string; state: "ok" | "cooldown" | "login"; until?: string; model?: string;
+  accounts?: { cli: string; name: string; label?: string; state: "ok" | "cooldown" | "login" | "off"; until?: string; model?: string;
     /** How it signs in, as whom (email or API host, never a secret), the owner's pinned mode, and whether the next run uses it. */
     auth?: "oauth" | "api"; identity?: string; mode?: "auto" | "oauth" | "api"; active?: boolean }[];
   running?: { id: string; title: string; agent: string; started?: string; activity?: Activity }[];
@@ -363,6 +363,9 @@ const CLI_LABELS = (): Record<string, string> => ({
   "codex,claude": "Codex → Claude",
   "claude,codex": "Claude → Codex",
   codex: L("Codex only", "仅 Codex"),
+  "agy,claude": "Antigravity → Claude",
+  "claude,agy": "Claude → Antigravity",
+  agy: L("Antigravity only", "仅 Antigravity"),
 });
 export const cliKey = (clis: string[]) => clis.join(",");
 export const cliLabel = (clis: string[]) => CLI_LABELS()[cliKey(clis)] ?? clis.join(" → ");
@@ -396,7 +399,7 @@ export function settingsShown(v: SettingsView): SettingsView {
     routines?: Record<string, { enabled?: boolean; every?: string }>;
     host?: { max_parallel?: number };
     media_days?: number;
-    fleet?: { host_priority?: Record<string, number> };
+    fleet?: { host_priority?: Record<string, number>; host_tags?: Record<string, string[]> };
     slack?: Partial<SlackRules>;
   };
   const e = v.effective;
@@ -410,7 +413,8 @@ export function settingsShown(v: SettingsView): SettingsView {
     routines: e.routines.map((r) => ({ ...r, ...current.routines?.[r.name] })),
     max_parallel: current.host?.max_parallel ?? e.max_parallel,
     media_days: current.media_days ?? e.media_days,
-    hosts: e.hosts?.map((h) => ({ ...h, priority: current.fleet?.host_priority?.[h.host] ?? h.priority })),
+    // the cloud answers a save with the saved `current` but the previous `effective` until the primary pushes again
+    hosts: e.hosts?.map((h) => ({ ...h, priority: current.fleet?.host_priority?.[h.host] ?? h.priority, tags: current.fleet?.host_tags?.[h.host] ?? h.tags })),
     slack: e.slack && { ...e.slack, state: state!, rules: { ...e.slack.rules, ...rules } },
   } };
 }

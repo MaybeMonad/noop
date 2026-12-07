@@ -28,7 +28,7 @@ import { loginCodeMail, mimeBody } from "./codemail";
 import { EmailMessage } from "cloudflare:email";
 
 import { GUEST_TOKEN, guestApi, guestJoin, guestWho, guestsAdmin, initGuestSchema } from "./guests";
-import { seal, secretProblem, unseal } from "./secrets";
+import { ACCOUNT_SECRET, seal, secretProblem, unseal } from "./secrets";
 import { type OAuthState, PENDING_TTL_MS, authorizeUrl, callbackPage, discover, freshTokens, oauthVar, pkceChallenge, randomToken, register, tokenRequest } from "./mcp-oauth";
 import { mcpServers } from "../../app/mcp-servers";
 
@@ -58,6 +58,7 @@ interface Env {
   HUB_LANG?: string;        // [owner] language: "en" gives English text, otherwise Simplified Chinese
   HUB_ALLOW_IPS?: string;   // optional source-IP allow-list (IPs / CIDRs, comma or space separated); set → everyone else gets 403
   HUB_TELEMETRY?: string;   // "off": no daily usage report (telemetry.ts); from [telemetry] enabled
+  HUB_DAILY_WRITE_BUDGET?: string; // optional deployment-specific SQLite row allowance for throttling
   NOOP_BUILD?: string;      // the Noop build date the primary deployed (a --var of noop cloud deploy)
 }
 
@@ -91,21 +92,23 @@ export default {
   async fetch(req: Request, env: Env): Promise<Response> {
     setLang(env.HUB_LANG);
     const url = new URL(req.url);
-    // Moved: machines still pointing here keep working (and pick up the new [cloud] url from the shared config).
-    // IP allow-list (HUB_ALLOW_IPS): checked before anything else, static assets included
-    if (env.HUB_ALLOW_IPS?.trim()) {
-      const { nets, bad } = parseAllowList(env.HUB_ALLOW_IPS);
-      if (bad.length) console.error(`HUB_ALLOW_IPS: ignored ${bad.join(" ")}`);
-      const ip = req.headers.get("cf-connecting-ip") ?? "";
-      if (!ipAllowed(ip, nets)) return ipBlocked(req, ip);
-    }
-    if (env.HUB_MOVED_TO) return fetch(new Request(env.HUB_MOVED_TO.replace(/\/$/, "") + url.pathname + url.search, req));
+    // The release channel is public (a redirect to the GitHub release assets, never hub data) and stays outside the
+    // IP allow-list: installed apps check for updates from whatever network they happen to run on.
     // NSH requests the signature and relative assets beside the channel manifest.
     const direct = /^\/api\/updates\/direct\/(latest\.json(?:\.sig)?|noop-[a-z0-9_.-]+)$/.exec(url.pathname);
     if (direct && (req.method === "GET" || req.method === "HEAD")) {
       const name = direct[1].startsWith("latest.") ? "direct-" + direct[1] : direct[1];
       return Response.redirect("https://github.com/huacnlee/noop/releases/latest/download/" + name, 302);
     }
+    // IP allow-list (HUB_ALLOW_IPS): everything else, static assets included
+    if (env.HUB_ALLOW_IPS?.trim()) {
+      const { nets, bad } = parseAllowList(env.HUB_ALLOW_IPS);
+      if (bad.length) console.error(`HUB_ALLOW_IPS: ignored ${bad.join(" ")}`);
+      const ip = req.headers.get("cf-connecting-ip") ?? "";
+      if (!ipAllowed(ip, nets)) return ipBlocked(req, ip);
+    }
+    // Moved: machines still pointing here keep working (and pick up the new [cloud] url from the shared config).
+    if (env.HUB_MOVED_TO) return fetch(new Request(env.HUB_MOVED_TO.replace(/\/$/, "") + url.pathname + url.search, req));
     const mcp = isMcpPath(url.pathname);
     if (mcp && req.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
     if (!mcp && HASHED.test(url.pathname) && req.method === "GET") return hashedAsset(req, env, url);
@@ -351,10 +354,14 @@ export class Hub extends DurableObject<Env> {
     }
   }
   /** The tightest of today's allowances, as a fraction of the free plan. */
-  used() { const u = this.today(); return Math.max(u.requests / FREE.requests, u.rowsRead / FREE.rowsRead, u.rowsWritten / FREE.rowsWritten); }
+  writeBudget() {
+    const n = Number(this.env.HUB_DAILY_WRITE_BUDGET);
+    return Number.isSafeInteger(n) && n > 0 ? n : FREE.rowsWritten;
+  }
+  used() { const u = this.today(); return Math.max(u.requests / FREE.requests, u.rowsRead / FREE.rowsRead, u.rowsWritten / this.writeBudget()); }
   level(): "ok" | "lean" | "shed" { const f = this.used(); return f < LEAN ? "ok" : f < SHED ? "lean" : "shed"; }
   usageView() {
-    return { ...this.today(), level: this.level(), dbBytes: this.ctx.storage.sql.databaseSize, free: FREE, target: TARGET,
+    return { ...this.today(), level: this.level(), dailyWriteBudget: this.writeBudget(), dbBytes: this.ctx.storage.sql.databaseSize, free: FREE, target: TARGET,
       sockets: { owner: this.ctx.getWebSockets("owner").length, host: this.ctx.getWebSockets("host").length } };
   }
 
@@ -933,6 +940,20 @@ export class Hub extends DurableObject<Env> {
       if (value === null || value === "") this.sql.exec("DELETE FROM secrets WHERE name = ?", name as string);
       else this.sql.exec("INSERT OR REPLACE INTO secrets (name, sealed, updated) VALUES (?, ?, ?)", name as string, await seal(this.env.HUB_TOKEN, name as string, value as string), new Date().toISOString());
       return json({ secrets: this.sql.exec("SELECT name, updated FROM secrets ORDER BY name").toArray() });
+    }
+    // the owner's AI-account editor shows the stored keys (masked until asked) and hosts, so they can be edited in place;
+    // only AI-account credentials come back this way, never other shared secrets
+    if (p === "/api/secrets/reveal" && m === "POST") {
+      if (who === "machine") return json({ error: "forbidden" }, 403);
+      const { names } = (await req.json().catch(() => ({}))) as { names?: unknown };
+      if (!Array.isArray(names) || names.length > 200 || !names.every((n) => typeof n === "string" && ACCOUNT_SECRET.test(n))) return json({ error: "AI account credential names only" }, 400);
+      const out: Record<string, string> = {};
+      for (const n of new Set(names as string[])) {
+        const r = this.sql.exec("SELECT sealed FROM secrets WHERE name = ?", n).toArray()[0];
+        const v = r ? await unseal(this.env.HUB_TOKEN, n, r.sealed as string) : null;
+        if (v !== null) out[n] = v;
+      }
+      return Response.json({ values: out }, { headers: { "Cache-Control": "no-store" } });
     }
     if (p === "/api/secrets/values" && m === "GET") {
       if (who !== "machine") return json({ error: "forbidden" }, 403);
