@@ -570,11 +570,16 @@ export async function startLogin(a: Account, cfg: Cfg) {
   };
   if (!pty) void Promise.all([pump(proc.stdout as ReadableStream), pump(proc.stderr as ReadableStream)]);
   proc.exited.then(async (code) => {
+    const started = pending.get(id)?.started; // this attempt's own start, kept across a mid-flight backoff reset
     pending.delete(id);
     const st = load();
     const ok = code === 0;
     const fails = nextLoginFails(st.accounts[k]?.login_fails ?? 0, ok);
-    st.accounts[k] = { ...st.accounts[k], needs_login: !ok, login_id: undefined, cooldown_until: undefined, login_fails: fails || undefined };
+    const prev = st.accounts[k] ?? {};
+    st.accounts[k] = { ...prev, needs_login: !ok, login_id: undefined, cooldown_until: undefined, login_fails: fails || undefined };
+    // A reportFailure while this login was pending resets login_tried, and startLogin's pending guard then records
+    // nothing: a failed attempt must still re-arm the backoff from when it began, or the next retry skips it.
+    if (!ok) st.accounts[k].login_tried = started ?? prev.login_tried ?? Date.now();
     save(st);
     const next = fails ? ` → next try in ${Math.round(loginBackoffMs(fails) / 60_000)}m` : "";
     journal(host, ok ? `${k} logged in (${id})` : `${k} login ${id} failed (exit ${code})${next}`);
