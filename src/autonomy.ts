@@ -22,7 +22,10 @@ export function needsApproval(cfg: Cfg, source: string): boolean {
   // onboarding: everything self-generated, except the hub's own housekeeping. Match the exact source, not a prefix:
   // `routine:evolve` used to pass `routine:evolve-deep` (and `learn` would pass any `learn-*` routine), so a new
   // routine could bypass the owner's approval just by starting with one of these words.
-  return !/^(?:idle|routine:(?:evolve|evolve-deep|triage-inbound|daily-report|learn))$/.test(source);
+  // `memory-budget` is the compaction card rules.ts mints when a memory file outgrows FILE_BUDGET. It only edits
+  // memory/ (the architect's Tier 0), yet onboarding parked it in tasks/proposed, so the repair for an over-budget
+  // hub waited for an owner who approves nothing and the card had to be retired by hand once files fit again.
+  return !/^(?:idle|memory-budget|routine:(?:evolve|evolve-deep|triage-inbound|daily-report|learn))$/.test(source);
 }
 
 const QUEUED = ["inbox", "active", "waiting", "blocked"];

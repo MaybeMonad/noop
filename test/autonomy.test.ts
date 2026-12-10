@@ -339,6 +339,8 @@ test("read-only routines skip approval at onboarding; others and followups stay 
   expect(A.needsApproval(cfg, "routine:learn")).toBe(false);
   expect(A.needsApproval(cfg, "routine:evolve-x")).toBe(true); // a prefix alone must not bypass approval
   expect(A.needsApproval(cfg, "routine:daily-report-drafts")).toBe(true);
+  expect(A.needsApproval(cfg, "memory-budget")).toBe(false); // the hub's own compaction card
+  expect(A.needsApproval(cfg, "memory-budget-extra")).toBe(true); // exact source only
 });
 
 test("ids: non-primary hosts are tagged, primary skips ids taken in any state", () => {
